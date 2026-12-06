@@ -11,7 +11,7 @@ Interface (required by the arena):
   get_move(board, time_limit) -> chess.Move from board.legal_moves
 """
 
-# best is 12-8 against level 0
+# Final score: my_bot 50.5 - 49.5 stockfish-skill0 remove pawn structure
 import time
 from array import array
 
@@ -22,7 +22,7 @@ INF = 10 ** 9
 CHECKMATE = 10 ** 6
 MAX_DEPTH = 127
 MAX_Q_DEPTH = 4
-TIME_SAFETY = 0.80          # stop thinking at 65% of the time limit (abort + IPC overhead)
+TIME_SAFETY = 0.85          # stop thinking at 65% of the time limit (abort + IPC overhead)
 NODE_CHECK = 256            # check the clock every this many nodes
 
 TT_BITS = 22                       # 2^22 = 4.19M entries * 16 B = 64 MB (try 23 for 128 MB)
@@ -207,41 +207,6 @@ TURN_KEY = _ARR[780]        # included in the hash when it is White's turn
 CASTLE_MASK = (chess.BB_A1 | chess.BB_E1 | chess.BB_H1 |
                chess.BB_A8 | chess.BB_E8 | chess.BB_H8)
 
-
-def push_hash(board, move, h):
-    """Push `move` on `board` and return the Zobrist hash of the new position.
-
-    `h` is the hash BEFORE the move. Ordinary moves, captures and promotions
-    are updated incrementally; anything that can touch castling rights or the
-    en passant term is recomputed from scratch with pg.zobrist_hash().
-    """
-    frm, to = move.from_square, move.to_square
-    pt = board.piece_type_at(frm)
-
-    if (board.ep_square is not None                      # old ep term may need removing; covers en passant captures
-            or (board.castling_rights and 
-            (pt == chess.KING or board.castling_rights & (chess.BB_SQUARES[frm] | chess.BB_SQUARES[to])))   # castling / rights changes
-            or (pt == chess.PAWN and abs(to - frm) == 16)):                    # double push creates ep square
-        board.push(move)
-        return pg.zobrist_hash(board)
-
-    us = board.turn
-    captured = board.piece_type_at(to)
-
-    h ^= PK[us][pt][frm]                                 # piece leaves origin
-    if captured:
-        h ^= PK[not us][captured][to]                    # captured piece removed
-    h ^= PK[us][move.promotion or pt][to]                # piece (or promoted piece) lands
-    h ^= TURN_KEY                                        # side to move flips
-
-    board.push(move)
-    return h
-
-
-DEADLINE = 0.0
-nodes = 0
-qnodes = 0
-
 FILES = chess.BB_FILES
 FULL = chess.BB_ALL
 NOT_A = ~chess.BB_FILE_A & FULL
@@ -308,6 +273,90 @@ def pawn_structure(wp, bp):
     PAWN_CACHE[key] = (tm, te)
     return tm, te
 
+def piece_terms(board):
+    occ_co, pawns = board.occupied_co, board.pawns
+    mg = eg = 0
+    for color in (True, False):
+        opp = not color
+        own_p = pawns & occ_co[color]
+        opp_p = pawns & occ_co[opp]
+        ksq, oksq = board.king(color), board.king(opp)
+        zone = chess.BB_KING_ATTACKS[oksq] | chess.BB_SQUARES[oksq]
+        safe = ~(own_p | pawn_attacks_bb(opp_p, opp))     # mobility area
+        m = e = 0
+        units = attackers = 0
+
+        if chess.popcount(board.bishops & occ_co[color]) >= 2:    # bishop pair
+            m += 30; e += 50
+
+        for pt, wm, we, base, uw in ((chess.KNIGHT, 4, 4, 4, 2), (chess.BISHOP, 4, 4, 6, 2),
+                                     (chess.ROOK, 2, 4, 7, 3), (chess.QUEEN, 1, 2, 13, 5)):
+            for sq in chess.scan_forward(board.pieces_mask(pt, color)):
+                att = board.attacks_mask(sq)
+                n = chess.popcount(att & safe)
+                m += wm * (n - base); e += we * (n - base)   # mobility
+                if att & zone:
+                    units += uw; attackers += 1
+                f = chess.square_file(sq)
+                if pt == chess.ROOK:                         # open / semi-open file
+                    if not (FILES[f] & own_p):
+                        if not (FILES[f] & opp_p): m += 25; e += 10
+                        else:                       m += 12; e += 5
+                elif pt == chess.KNIGHT:                     # outpost
+                    rel = chess.square_rank(sq) if color else 7 - chess.square_rank(sq)
+                    if (3 <= rel <= 5
+                            and chess.BB_PAWN_ATTACKS[opp][sq] & own_p
+                            and not (opp_p & ADJ[f] & PASSED[color][sq])):
+                        m += 20; e += 10
+
+        if attackers >= 2:                                   # attack on enemy king
+            m += KING_ATTACK[min(units, 9)]
+
+        # own king safety: pawn shield + open files next to king
+        m -= 8 * (3 - min(chess.popcount(own_p & SHIELD[color][ksq]), 3))
+        kf = chess.square_file(ksq)
+        for f in range(max(0, kf - 1), min(7, kf + 1) + 1):
+            if not (own_p & FILES[f]):
+                m -= 20 if not (opp_p & FILES[f]) else 10
+
+        if color: mg += m; eg += e
+        else:     mg -= m; eg -= e
+    return mg, eg
+
+def push_hash(board, move, h):
+    """Push `move` on `board` and return the Zobrist hash of the new position.
+
+    `h` is the hash BEFORE the move. Ordinary moves, captures and promotions
+    are updated incrementally; anything that can touch castling rights or the
+    en passant term is recomputed from scratch with pg.zobrist_hash().
+    """
+    frm, to = move.from_square, move.to_square
+    pt = board.piece_type_at(frm)
+
+    if (board.ep_square is not None                      # old ep term may need removing; covers en passant captures
+            or (board.castling_rights and 
+            (pt == chess.KING or board.castling_rights & (chess.BB_SQUARES[frm] | chess.BB_SQUARES[to])))   # castling / rights changes
+            or (pt == chess.PAWN and abs(to - frm) == 16)):                    # double push creates ep square
+        board.push(move)
+        return pg.zobrist_hash(board)
+
+    us = board.turn
+    captured = board.piece_type_at(to)
+
+    h ^= PK[us][pt][frm]                                 # piece leaves origin
+    if captured:
+        h ^= PK[not us][captured][to]                    # captured piece removed
+    h ^= PK[us][move.promotion or pt][to]                # piece (or promoted piece) lands
+    h ^= TURN_KEY                                        # side to move flips
+
+    board.push(move)
+    return h
+
+
+DEADLINE = 0.0
+nodes = 0
+qnodes = 0
+
 class TimeUp(Exception):
     """Raised to unwind the search when the move deadline is reached."""
 
@@ -324,9 +373,10 @@ def evaluate(board):
         phase = 24
     wp = board.pawns & board.occupied_co[True]
     bp = board.pawns & board.occupied_co[False]
-    pm, pe = pawn_structure(wp,bp)
-    mg+=pm
-    eg+=pe
+    pm,pe = pawn_structure(wp,bp)
+    xm,xe = piece_terms(board)
+    mg+=pm+xm
+    eg+=pe+xe
     score = (mg * phase + eg * (24 - phase)) / 24
     return score if board.turn else -score
 
@@ -573,26 +623,7 @@ def see(board, move):
 
     return gain[0]
 
-# ordering moves using see SEE's use
-def order_captures(board, moves):
-    scored_moves = []
-
-    for move in moves:
-        see_score = see(board, move)
-        scored_moves.append((see_score, move))
-
-    # Best SEE captures first
-    scored_moves.sort(key=lambda item: item[0], reverse=True)
-
-    return scored_moves
-
-def captures_mvv_lva(board,moves):  # most valuable victim least valuable attacker ranking
-    out = []
-    for move in moves:
-        victim = board.piece_type_at(move.to_square) or chess.PAWN
-        out.append((10 * PIECE_VALUE[victim] - PIECE_VALUE[board.piece_type_at(move.from_square)], victim, move))
-    out.sort(key=lambda t: t[0], reverse=True)
-    return out
+# removed mvv_lva done inline
 
 def quiescence(board, ply, alpha, beta, depth, h):
     """Search only captures/promotions until a quiet position. h = Zobrist hash of board."""
@@ -602,9 +633,6 @@ def quiescence(board, ply, alpha, beta, depth, h):
         return evaluate(board)
     if not qnodes & (NODE_CHECK - 1) and time.perf_counter() > DEADLINE:
         raise TimeUp
-
-    if ply > 0 and _is_draw(board):
-        return 0
 
     # --- QTT probe ---
     idx = h & QTT_MASK
@@ -644,17 +672,35 @@ def quiescence(board, ply, alpha, beta, depth, h):
         if best >= beta:
             # stand-pat cutoff: store too, it saves a costly evaluate() next time
             QTT_KEYS[idx] = h
-            QTT_DATA[idx] = LOWERBOUND | ((int)(score_to_tt(best, ply) + SCORE_OFFSET) << 2)
+            QTT_DATA[idx] = LOWERBOUND | ((int(score_to_tt(best, ply) + SCORE_OFFSET )) << 2)
             return best
         alpha = max(alpha, best)
-        moves = list(board.generate_legal_captures())
-        for _,victim, move in captures_mvv_lva(board, moves):
-            if stand_pat + PIECE_VALUE[victim] + 200 <=alpha: #delta pruning 
+
+        opp = not board.turn
+        scored = []
+        for move in board.generate_pseudo_legal_captures():
+            promo = move.promotion
+            if promo and promo!=chess.QUEEN : # underpromotion is not concern of quiescence
                 continue
-            if(PIECE_VALUE[victim] < PIECE_VALUE[board.piece_type_at(move.from_square)]
+            victim = board.piece_type_at(move.to_square) or chess.PAWN
+            vv = PIECE_VALUE[victim]
+            if not promo and stand_pat + vv + 200 <=alpha: #delta pruning 
+                continue
+            attacker = board.piece_type_at(move.from_square)
+            av = PIECE_VALUE[attacker]
+
+            if(vv < av and attacker != chess.KING and board.is_attacked_by(opp, move.to_square) # cheap test first seeing if there exists an attacker
                 and see(board, move) < 0 ) : # only check possibly losing captures with see (aggressive <0 version)
                 continue
+            scored.append((10*vv-av + (800 if promo else 0), move)) # promotion bonus
+        
+        scored.sort(key = lambda t:t[0], reverse=True)
+
+        for _,move in scored :
             child_h = push_hash(board, move, h)
+            if board.was_into_check():
+                board.pop()     # lazy legality
+                continue
             score = -quiescence(board, ply + 1, -beta, -alpha, depth + 1, child_h)
             board.pop()
             if score > best:
@@ -674,6 +720,13 @@ def quiescence(board, ply, alpha, beta, depth, h):
     QTT_KEYS[idx] = h
     QTT_DATA[idx] = flag | ((int)(score_to_tt(best, ply) + SCORE_OFFSET) << 2)
     return best
+
+def gen_moves(board, tt_move, tt_ok, ply):
+    # Yield TT move first then rest in order
+    if tt_ok:
+        yield tt_move
+    rest = [ m for m in board.legal_moves if m!=tt_move] #if tt_move did not cut off
+    yield from order_moves(rest, board, None, ply)
 
 def negamax(board, depth, ply, alpha, beta, extensions, h):
     """Negamax with alpha-beta pruning; returns (score, best_move). h = Zobrist hash of board."""
@@ -710,10 +763,6 @@ def negamax(board, depth, ply, alpha, beta, extensions, h):
                 return tt_score, tt_move
             if tt_flag == UPPERBOUND and tt_score <= alpha:
                 return tt_score, tt_move
-
-    moves = list(board.legal_moves)
-    if not moves:
-        return (-(CHECKMATE-ply) if in_check else 0), None
     
     # Null Move pruning (non PV nodes) If i pass and opponent still cannot hurt me, this node >=beta
     if(beta - alpha == 1 and not in_check and depth >=3 and board.move_stack and board.move_stack[-1] # last move was not null
@@ -728,11 +777,13 @@ def negamax(board, depth, ply, alpha, beta, extensions, h):
         board.pop()
         if score >= beta :
             return (beta if abs(score)>CHECKMATE-10000 else score), None # return score if not checkmated
-     
+    
+    tt_ok = tt_move is not None and board.is_legal(tt_move)
     original_alpha, original_beta = alpha, beta
     best = -INF
     best_move = None
-    for i,move in enumerate(order_moves(moves, board, tt_move, ply)):
+
+    for i,move in enumerate(gen_moves(board, tt_move, tt_ok, ply)):
         is_cap = board.is_capture(move) # if a capture
         child_h = push_hash(board, move, h)
 
@@ -763,6 +814,9 @@ def negamax(board, depth, ply, alpha, beta, extensions, h):
                 HISTORY[move.from_square][move.to_square] += depth*depth
             break
 
+    if best == -INF:  # no legal moves were generated: checkmate or stalemate
+        return (-(CHECKMATE-ply) if in_check else 0), None
+    
     if best <= original_alpha:
         flag = UPPERBOUND
     elif best >= original_beta:
